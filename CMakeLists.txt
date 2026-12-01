@@ -27,6 +27,5 @@ else()
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
 
-# Подпроекты
-add_subdirectory(client_server)
-add_subdirectory(client_server_udp)
+# Учебные примеры
+add_subdirectory(examples)

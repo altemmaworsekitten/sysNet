@@ -1,0 +1,2 @@
+add_subdirectory(client_server_tcp)
+add_subdirectory(client_server_udp)
