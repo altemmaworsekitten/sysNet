@@ -1,96 +1,85 @@
-// Это реализация клиента. Для него необходимо:
-// - создать файловый дескриптор сокета
-// - подключиться по адресу и прикрепить подключение к сокету
-// - читать/писать данные по сокету
+#include "game.hpp"
 
-#include <network_common.hpp>
+namespace {
 
-#include <iostream>
-#include <string>
-#include <cstring>
-#include <exception>
+bool show_result(char code) {
+    switch (static_cast<rps::Result>(code)) {
+    case rps::Result::win:
+        std::cout << "You won!\n";
+        return true;
+    case rps::Result::loss:
+        std::cout << "You lost.\n";
+        return true;
+    case rps::Result::draw:
+        std::cout << "Draw.\n";
+        return true;
+    case rps::Result::invalid:
+        std::cerr << "The server rejected the move.\n";
+        return false;
+    }
+    std::cerr << "Unknown response from the server.\n";
+    return false;
+}
 
-int main()
-{
+} // namespace
+
+int main(int argc, char** argv) {
     Startup();
+    const rps::NetworkCleanup cleanup;
+    rps::ignore_broken_pipe();
 
-    // Создаем файловый дескриптор сокета:
-    // - AF_INET означает "Address Family - internet IPv4"
-    // - SOCK_STREAM - это потоковый сокет, для взаимодействия по сети будет использоваться
-    //                 протокол транспортного уровня TCP (выполняется контроль передачи)
-    // - 0 - протокол выбирается автоматически, однако можно указать что-либо конкретное
-    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == INVALID_SOCKET)
-    {
-        std::cerr << "Error creating socket: " << std::strerror( errno ) << std::endl;
+    if (argc > 3) {
+        std::cerr << "Usage: client [IPv4:port [1|2|3]]\n";
         return 1;
     }
-
-    // На этом этапе пользователь вводит адрес сервера, к которому нужно подключиться
-    // Например, 127.0.0.1:25565
-    std::cout << "Enter IP-address to connect to [xxx.xxx.xxx.xxx:ppppp]:" << std::endl;
-
-    std::string line;
-    std::getline(std::cin, line);
-
     std::string address;
-    short port;
-    try
-    {
-        size_t colon = line.find(':');
-        if (colon == std::string::npos)
-        {
-            throw std::exception{};
+    if (argc >= 2) {
+        address = argv[1];
+    } else {
+        std::cout << "Server IPv4:port [127.0.0.1:12345]: " << std::flush;
+        if (!std::getline(std::cin, address)) {
+            return 1;
         }
-        address = line.substr(0, colon);
-        port = static_cast<short>(std::stoi(line.substr(colon + 1)));
+        if (address.empty()) {
+            address = rps::default_address;
+        }
     }
-    catch ( const std::exception& )
-    {
-        // Делаем защиту от дурачка, который неправильно ввел данные
-        std::cerr << "Error occured: wrong IP address format" << std::endl;
-        close(sock); // При любой ошибке и дальше нужно сначала закрыть сокет, а потом выйти
+    const auto endpoint = rps::parse_address(address);
+    if (!endpoint) {
+        std::cerr << "Invalid IPv4 address or port.\n";
         return 1;
     }
 
-    // Этими действиями мы преобразуем введенный адрес к нужному внутреннему представлению
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // Обратите внимание на функцию htons - она расшифровывается как
-    // Host TO Network Short - перевести порядок следования байт в числе типа short из хостового в сетевой
-    // Сетевой порядок следования байт - это Big Endian, а на хосте с архитектурой x86 - Little Endian.
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, address.c_str(), &addr.sin_addr);
-
-    // Подключаемся к серверу по заданному адресу, тем самым закрепляя сокет за сервером
-    // Обратите внимание, что мы нашу структуру должны привести к более общему типу sockaddr
-    int rv = connect(sock, reinterpret_cast< sockaddr* >( &addr ), sizeof(sockaddr_in));
-    if (rv == -1)
-    {
-        std::cerr << "Error connecting to server: " << std::strerror( errno ) << std::endl;
-        close(sock);
+    std::string input;
+    if (argc == 3) {
+        input = argv[2];
+    } else {
+        std::cout << "Choose 1 (rock), 2 (paper) or 3 (scissors): " << std::flush;
+        if (!std::getline(std::cin, input)) {
+            return 1;
+        }
+    }
+    const auto choice = input.size() == 1 ? rps::parse_gesture(input.front()) : std::nullopt;
+    if (!choice) {
+        std::cerr << "Enter 1, 2 or 3.\n";
         return 1;
     }
 
-    std::cout << "Connected, start writing messages!" << std::endl;
-
-    while (true)
-    {
-        // Вводим значения, пока не отправим Ctrl + D (Ctrl + C) или не введем .exit
-        std::getline(std::cin, line);
-        if (line == ".exit" || std::cin.eof())
-        {
-            break;
-        }
-
-        // Отправляем данные на сервер с помощью send
-        // В Unix для тех же целей можно использовать write()
-        send(sock, line.c_str(), static_cast<netsize_t>(line.size()), 0);
+    rps::Socket server(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    const auto* socket_address = reinterpret_cast<const sockaddr*>(&*endpoint);
+    if (!server || connect(server.get(), socket_address, static_cast<int>(sizeof(*endpoint))) != 0) {
+        std::cerr << "Cannot connect to " << address << '\n';
+        return 1;
     }
-
-    // Закрываем сокет, вместе с ним соединение
-    close(sock);
-
-    Cleanup();
-    return 0;
+    if (!rps::send_byte(server.get(), static_cast<char>(*choice))) {
+        std::cerr << "Cannot send the move.\n";
+        return 1;
+    }
+    std::cout << "Waiting for the other player..." << std::endl;
+    const auto result = rps::read_byte(server.get());
+    if (!result) {
+        std::cerr << "Connection closed before the result arrived.\n";
+        return 1;
+    }
+    return show_result(*result) ? 0 : 1;
 }
