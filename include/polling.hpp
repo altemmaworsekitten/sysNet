@@ -9,7 +9,7 @@
 
 using pollfd_t = WSAPOLLFD;
 
-int poll(pollfd_t* pfd, int n, int timeout)
+inline int poll(pollfd_t* pfd, unsigned long n, int timeout)
 {
     return WSAPoll(pfd, n, timeout);
 }

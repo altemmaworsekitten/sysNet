@@ -1,139 +1,144 @@
-// Это реализация сервера. Для него необходимо:
-// - создать файловый дескриптор сокета
-// - закрепить сетевой адрес за сокетом
-// - начать прослушивание сокета
-// - принять соединение
-// - читать/писать данные по сокету принятного соединения
+#include <chat.hpp>
 
-#include <network_common.hpp>
-
-#include <iostream>
-#include <cstring>
-#include <csignal>
-#include <thread>
-#include <mutex>
 #include <atomic>
 #include <list>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
-std::atomic_bool run = true;
-std::mutex mutex;
+namespace {
 
-// Функция, принимающая соединения
-void HandleConnection(int client, std::reference_wrapper<std::string> wrapper)
-{
-    char data[64];
-    while (true)
-    {
-        // Принимаем данные с клиента с помощью recv
-        // В Unix для тех же целей можно использовать read()
-        ssize_t bytes = recv(client, data, static_cast<netsize_t>(sizeof(data)), 0);
-        if (bytes <= 0)
-        {
-            break;
+struct Peer {
+    explicit Peer(chat::Socket socket) : connection(std::move(socket)) {}
+
+    void send_message(std::string_view message) {
+        std::lock_guard lock(send_mutex);
+        if (!chat::send_all(connection.get(), message)) {
+            connection.shutdown_both();
         }
-
-        std::lock_guard lock(mutex);
-        std::cout << "From " << wrapper.get() << ": ";
-        std::cout.write(data, bytes);
-        std::cout << std::endl;
     }
-}
 
+    chat::Socket connection;
+    std::mutex send_mutex;
+    std::atomic_bool finished{false};
+};
 
-int main()
-{
-    Startup();
+class Room {
+public:
+    explicit Room(bool log_only) : log_only_(log_only) {}
 
-    auto stopFunc = [](int){ run = false; };
-    std::signal(SIGINT, stopFunc);
-    std::signal(SIGTERM, stopFunc);
+    void handle(const std::shared_ptr<Peer>& peer) {
+        chat::Conversation conversation;
+        char buffer[4096];
+        for (;;) {
+            const auto size = recv(peer->connection.get(), buffer, static_cast<netsize_t>(sizeof(buffer)), 0);
+            if (size < 0 && chat::interrupted(chat::socket_error())) {
+                continue;
+            }
+            if (size <= 0 || !conversation.receive(
+                    std::string_view(buffer, static_cast<std::size_t>(size)),
+                    [&](const std::string& name) { join(peer, name); },
+                    [&](std::string_view message) { publish(peer, message); })) {
+                break;
+            }
+        }
+        {
+            std::lock_guard lock(mutex_);
+            std::erase(peers_, peer);
+        }
+        peer->connection.shutdown_both();
+        peer->finished = true;
+    }
 
-    // Создаем файловый дескриптор сокета:
-    // - AF_INET означает "Address Family - internet IPv4"
-    // - SOCK_STREAM - это потоковый сокет, для взаимодействия по сети будет использоваться
-    //                 протокол транспортного уровня TCP (выполняется контроль передачи)
-    // - 0 - протокол выбирается автоматически, однако можно указать что-либо конкретное
-    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == -1)
-    {
-        std::cerr << "Error creating socket: " << std::strerror( errno ) << std::endl;
+private:
+    void join(const std::shared_ptr<Peer>& peer, const std::string& name) {
+        std::lock_guard lock(mutex_);
+        peers_.push_back(peer);
+        std::cout << "Connected: " << name << std::endl;
+    }
+
+    void publish(const std::shared_ptr<Peer>& sender, std::string_view message) {
+        std::vector<std::shared_ptr<Peer>> recipients;
+        {
+            std::lock_guard lock(mutex_);
+            std::cout << message << std::flush;
+            if (!log_only_) {
+                recipients = peers_;
+            }
+        }
+        // Socket writes are serialized per receiver. Keeping a shared reference
+        // to the peer prevents descriptor reuse during a concurrent broadcast.
+        for (const auto& peer : recipients) {
+            if (peer != sender) {
+                peer->send_message(message);
+            }
+        }
+    }
+
+    bool log_only_;
+    std::mutex mutex_;
+    std::vector<std::shared_ptr<Peer>> peers_;
+};
+
+struct Worker {
+    Worker(std::shared_ptr<Peer> peer, Room& room)
+        : peer(std::move(peer)), thread([connection = this->peer, &room] { room.handle(connection); }) {}
+
+    std::shared_ptr<Peer> peer;
+    std::jthread thread;
+};
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    chat::Network network;
+    const auto options = chat::server_options(argc, argv);
+    if (!options) {
+        std::cerr << "Usage: async_server [IP:port] [--log-only]\n";
         return 1;
     }
-
-    // Задаем адрес сервера, по которому будет закреплен сокет 
-    // Например, 127.0.0.1:12345
-    // По хорошему, этот адрес должен быть не петлей, но для теста сойдет
-    std::string address = "127.0.0.1";
-    short port = 12345;
-
-    // Этими действиями мы преобразуем адрес к нужному внутреннему представлению
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // Обратите внимание на функцию htons - она расшифровывается как
-    // Host TO Network Short - перевести порядок следования байт в числе типа short из хостового в сетевой
-    // Сетевой порядок следования байт - это Big Endian, а на хосте с архитектурой x86 - Little Endian.
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, address.c_str(), &addr.sin_addr);
-
-    // Закрепляем сокет сервера за переданным адресом
-    int rv = bind(sock, reinterpret_cast< sockaddr* >( &addr ), sizeof(sockaddr_in));
-    if (rv == -1)
-    {
-        std::cerr << "Error binding socket: " << std::strerror( errno ) << std::endl;
-        close(sock); // При любой ошибке и дальше нужно сначала закрыть сокет, а потом выйти
+    auto listener = chat::listen_at(*chat::endpoint(options->address));
+    if (!listener) {
+        std::cerr << "Cannot listen on " << options->address << '\n';
         return 1;
     }
+    std::signal(SIGINT, chat::stop_server);
+    std::signal(SIGTERM, chat::stop_server);
+    std::cout << "Listening on " << options->address << std::endl;
 
-    // Прослушиваем сокет на наличие ожидающих обработки подключений
-    // Второй аргумент здесь - это максимальное количество ожидаемых подключений в очереди
-    rv = listen(sock, 1);
-    if (rv == -1)
-    {
-        std::cerr << "Error listening socket: " << std::strerror( errno ) << std::endl;
-        close(sock);
-        return 1;
-    }
-
-    std::cout << "Started listening connections on " << address << ":" << port << std::endl;
-
-    // Пул потоков (упрощенный), в каждом потоке будем обрабатывать подключения отдельно
-    std::list<std::thread> threadPool;
-    while(run)
-    {
-        sockaddr_in clientAddress;
-        socklen_t socklen; 
-
-        // Принимаем подключение, если оно есть, а если его нет - просто блокируемся и ждем
-        // Два следующих аргумента нужны для сохранения адреса подключившегося клиента, мы их не используем
-        socket_t client = accept(sock, reinterpret_cast<sockaddr*>(&clientAddress), &socklen);
-        if (client == INVALID_SOCKET)
-        {
-            std::cerr << "Error accepting client: " << std::strerror( errno ) << std::endl;
-            close(sock);
-            return 1;
+    Room room(options->log_only);
+    std::list<Worker> workers;
+    int exit_code = 0;
+    try {
+        while (!chat::stopping) {
+            workers.remove_if([](const Worker& worker) { return worker.peer->finished.load(); });
+            pollfd_t ready{listener.get(), POLLIN, 0};
+            const int count = chat::wait_sockets(&ready, 1, 200);
+            if (count < 0 && chat::interrupted(chat::socket_error())) {
+                continue;
+            }
+            if (count < 0 || (ready.revents & chat::poll_failed)) {
+                std::cerr << "Listener poll failed.\n";
+                exit_code = 1;
+                break;
+            }
+            if (ready.revents & POLLIN) {
+                chat::Socket fd(accept(listener.get(), nullptr, nullptr));
+                if (fd && chat::nonblocking(fd.get(), false) && chat::limit_send_time(fd.get())) {
+                    workers.emplace_back(std::make_shared<Peer>(std::move(fd)), room);
+                }
+            }
         }
-
-        std::string ip = inet_ntoa(clientAddress.sin_addr);
-        ip += ":" + std::to_string(ntohs(clientAddress.sin_port));
-
-        {
-            std::lock_guard lock(mutex);
-            std::cout << "Connected " << ip << std::endl;
-        }
-
-        threadPool.emplace_back(HandleConnection, client, std::ref(ip));
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        exit_code = 1;
     }
-
-    for (auto& thr : threadPool)
-    {
-        thr.detach();
+    for (const auto& worker : workers) {
+        worker.peer->connection.shutdown_both();
     }
-    
-    std::cout << "Finished!" << std::endl;
-
-    // Закрываем сокет, вместе с ним соединение
-    close(sock);
-
-    Cleanup();
-    return 0;
+    return exit_code;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

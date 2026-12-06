@@ -1,136 +1,110 @@
-// Это реализация сервера. Для него необходимо:
-// - создать файловый дескриптор сокета
-// - закрепить сетевой адрес за сокетом
-// - начать прослушивание сокета
-// - принять соединение
-// - читать/писать данные по сокету принятного соединения
+#include <chat.hpp>
 
-#include <network_common.hpp>
-#include <polling.hpp>
-
-#include <iostream>
-#include <cstring>
 #include <vector>
 
-int main()
-{
-    Startup();
+namespace {
 
-    // Создаем файловый дескриптор сокета:
-    // - AF_INET означает "Address Family - internet IPv4"
-    // - SOCK_STREAM - это потоковый сокет, для взаимодействия по сети будет использоваться
-    //                 протокол транспортного уровня TCP (выполняется контроль передачи)
-    // - 0 - протокол выбирается автоматически, однако можно указать что-либо конкретное
-    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == -1)
-    {
-        std::cerr << "Error creating socket: " << std::strerror( errno ) << std::endl;
-        return 1;
-    }
+struct Peer {
+    explicit Peer(chat::Socket socket) : connection(std::move(socket)) {}
 
-    // Задаем адрес сервера, по которому будет закреплен сокет 
-    // Например, 127.0.0.1:12345
-    // По хорошему, этот адрес должен быть не петлей, но для теста сойдет
-    std::string address = "127.0.0.1";
-    short port = 12345;
+    chat::Socket connection;
+    chat::Conversation conversation;
+    std::string output;
+};
 
-    // Этими действиями мы преобразуем адрес к нужному внутреннему представлению
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // Обратите внимание на функцию htons - она расшифровывается как
-    // Host TO Network Short - перевести порядок следования байт в числе типа short из хостового в сетевой
-    // Сетевой порядок следования байт - это Big Endian, а на хосте с архитектурой x86 - Little Endian.
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, address.c_str(), &addr.sin_addr);
-
-    // Закрепляем сокет сервера за переданным адресом
-    int rv = bind(sock, reinterpret_cast< sockaddr* >( &addr ), sizeof(sockaddr_in));
-    if (rv == -1)
-    {
-        std::cerr << "Error binding socket: " << std::strerror( errno ) << std::endl;
-        close(sock); // При любой ошибке и дальше нужно сначала закрыть сокет, а потом выйти
-        return 1;
-    }
-
-    // Прослушиваем сокет на наличие ожидающих обработки подключений
-    // Второй аргумент здесь - это максимальное количество ожидаемых подключений в очереди
-    rv = listen(sock, 1);
-    if (rv == -1)
-    {
-        std::cerr << "Error listening socket: " << std::strerror( errno ) << std::endl;
-        close(sock);
-        return 1;
-    }
-
-    std::cout << "Started listening connections on " << address << ":" << port << std::endl;
-
-    std::vector<pollfd_t> pollStruct
-    {
-        {
-            .fd = sock,
-            .events = POLLIN,
-            .revents = 0,
+void queue_message(std::vector<Peer>& peers, const Peer& sender, std::string_view text) {
+    for (auto& peer : peers) {
+        if (&peer == &sender || !peer.connection || peer.conversation.name.empty()) {
+            continue;
         }
-    };
+        if (peer.output.size() + text.size() > chat::max_queue) {
+            peer.connection.reset();
+        } else {
+            peer.output.append(text);
+        }
+    }
+}
 
-    char data[64];
-    while (true)
-    {
-        int n = poll(pollStruct.data(), pollStruct.size(), -1);
-        if (n > 0)
-        {
-            if (pollStruct[0].revents & POLLIN)
-            {
-                sockaddr_in clientAddress{ .sin_family = AF_INET, .sin_port = 0, .sin_addr = {}, .sin_zero = {}};
-                socklen_t socklen = 0;
-
-                // Принимаем подключение, если оно есть, а если его нет - просто блокируемся и ждем
-                // Два следующих аргумента нужны для сохранения адреса подключившегося клиента, мы их не используем
-                socket_t client = accept(sock, reinterpret_cast<sockaddr*>(&clientAddress), &socklen);
-                if (client == INVALID_SOCKET)
-                {
-                    std::cerr << "Error accepting client: " << std::strerror( errno ) << std::endl;
-                    close(sock);
-                    return 1;
+void read_peer(std::vector<Peer>& peers, Peer& peer, bool log_only) {
+    char buffer[4096];
+    const auto size = recv(peer.connection.get(), buffer, static_cast<netsize_t>(sizeof(buffer)), 0);
+    if (size < 0) {
+        const int error = chat::socket_error();
+        if (chat::would_block(error) || chat::interrupted(error)) {
+            return;
+        }
+    }
+    if (size <= 0 || !peer.conversation.receive(
+            std::string_view(buffer, static_cast<std::size_t>(size)),
+            [](const std::string& name) { std::cout << "Connected: " << name << std::endl; },
+            [&](std::string_view message) {
+                std::cout << message << std::flush;
+                if (!log_only) {
+                    queue_message(peers, peer, message);
                 }
-                std::cout << "Connected!" << std::endl;
-                pollStruct.push_back(pollfd{ .fd = client, .events = POLLIN, .revents = 0 });
+            })) {
+        peer.connection.reset();
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) try {
+    chat::Network network;
+    const auto options = chat::server_options(argc, argv);
+    if (!options) {
+        std::cerr << "Usage: poll_server [IP:port] [--log-only]\n";
+        return 1;
+    }
+    auto listener = chat::listen_at(*chat::endpoint(options->address));
+    if (!listener) {
+        std::cerr << "Cannot listen on " << options->address << '\n';
+        return 1;
+    }
+    std::signal(SIGINT, chat::stop_server);
+    std::signal(SIGTERM, chat::stop_server);
+    std::cout << "Listening on " << options->address << std::endl;
+
+    std::vector<Peer> peers;
+    std::vector<pollfd_t> descriptors;
+    while (!chat::stopping) {
+        descriptors.clear();
+        descriptors.push_back({listener.get(), POLLIN, 0});
+        for (const auto& peer : peers) {
+            const auto events = static_cast<short>(POLLIN | (peer.output.empty() ? 0 : POLLOUT));
+            descriptors.push_back({peer.connection.get(), events, 0});
+        }
+        const int count = chat::wait_sockets(descriptors.data(), descriptors.size(), 200);
+        if (count < 0 && chat::interrupted(chat::socket_error())) {
+            continue;
+        }
+        if (count < 0 || (descriptors.front().revents & (chat::poll_failed | POLLHUP))) {
+            std::cerr << "Listener poll failed.\n";
+            return 1;
+        }
+        for (std::size_t i = 0; i < peers.size(); ++i) {
+            auto& peer = peers[i];
+            const auto events = descriptors[i + 1].revents;
+            if (peer.connection && (events & (POLLIN | POLLHUP))) {
+                read_peer(peers, peer, options->log_only);
             }
-            else
-            {
-                for (size_t i = 1; i < pollStruct.size(); ++i)
-                {
-                    if (pollStruct[i].revents & POLLIN)
-                    {
-                        // Принимаем данные с клиента с помощью recv
-                        // В Unix для тех же целей можно использовать read()
-                        ssize_t bytes = recv(pollStruct[i].fd, data, static_cast<netsize_t>(sizeof(data)), 0);
-                        if (bytes <= 0)
-                        {
-                            pollStruct[i].fd = -1;
-                            continue;
-                        }
-
-                        std::cout.write(data, bytes);
-                        std::cout << std::endl;
-                    }
-                    else if (pollStruct[i].revents & POLLNVAL)
-                    {
-                        pollStruct[i].fd = -1;
-                    }
-                }
+            if (peer.connection && (events & chat::poll_failed)) {
+                peer.connection.reset();
+            }
+            if (peer.connection && (events & POLLOUT) && !chat::write_pending(peer.connection.get(), peer.output)) {
+                peer.connection.reset();
             }
         }
-        else
-        {
-            std::cerr << "poll interrupted" << std::endl;
-            break;
+        std::erase_if(peers, [](const Peer& peer) { return !peer.connection; });
+        if (descriptors.front().revents & POLLIN) {
+            chat::Socket fd(accept(listener.get(), nullptr, nullptr));
+            if (fd && chat::nonblocking(fd.get())) {
+                peers.emplace_back(std::move(fd));
+            }
         }
     }
-
-    // Закрываем сокет, вместе с ним соединение
-    close(sock);
-
-    Cleanup();
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }
