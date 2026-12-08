@@ -1,96 +1,40 @@
-// Это реализация клиента. Для него необходимо:
-// - создать файловый дескриптор сокета
-// - подключиться по адресу и прикрепить подключение к сокету
-// - читать/писать данные по сокету
-
-#include <network_common.hpp>
+#include "tcp_socket.h"
 
 #include <iostream>
-#include <string>
-#include <cstring>
-#include <exception>
+#include <stdexcept>
 
-int main()
-{
-    Startup();
-
-    // Создаем файловый дескриптор сокета:
-    // - AF_INET означает "Address Family - internet IPv4"
-    // - SOCK_STREAM - это потоковый сокет, для взаимодействия по сети будет использоваться
-    //                 протокол транспортного уровня TCP (выполняется контроль передачи)
-    // - 0 - протокол выбирается автоматически, однако можно указать что-либо конкретное
-    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock == INVALID_SOCKET)
-    {
-        std::cerr << "Error creating socket: " << std::strerror( errno ) << std::endl;
-        return 1;
-    }
-
-    // На этом этапе пользователь вводит адрес сервера, к которому нужно подключиться
-    // Например, 127.0.0.1:25565
-    std::cout << "Enter IP-address to connect to [xxx.xxx.xxx.xxx:ppppp]:" << std::endl;
-
-    std::string line;
-    std::getline(std::cin, line);
-
-    std::string address;
-    short port;
-    try
-    {
-        size_t colon = line.find(':');
-        if (colon == std::string::npos)
-        {
-            throw std::exception{};
+int main() {
+    try {
+        std::cout << "IPv4 address and port [127.0.0.1:12345]: ";
+        std::string endpoint;
+        if (!std::getline(std::cin, endpoint)) {
+            return 0;
         }
-        address = line.substr(0, colon);
-        port = static_cast<short>(std::stoi(line.substr(colon + 1)));
-    }
-    catch ( const std::exception& )
-    {
-        // Делаем защиту от дурачка, который неправильно ввел данные
-        std::cerr << "Error occured: wrong IP address format" << std::endl;
-        close(sock); // При любой ошибке и дальше нужно сначала закрыть сокет, а потом выйти
-        return 1;
-    }
-
-    // Этими действиями мы преобразуем введенный адрес к нужному внутреннему представлению
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // Обратите внимание на функцию htons - она расшифровывается как
-    // Host TO Network Short - перевести порядок следования байт в числе типа short из хостового в сетевой
-    // Сетевой порядок следования байт - это Big Endian, а на хосте с архитектурой x86 - Little Endian.
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, address.c_str(), &addr.sin_addr);
-
-    // Подключаемся к серверу по заданному адресу, тем самым закрепляя сокет за сервером
-    // Обратите внимание, что мы нашу структуру должны привести к более общему типу sockaddr
-    int rv = connect(sock, reinterpret_cast< sockaddr* >( &addr ), sizeof(sockaddr_in));
-    if (rv == -1)
-    {
-        std::cerr << "Error connecting to server: " << std::strerror( errno ) << std::endl;
-        close(sock);
-        return 1;
-    }
-
-    std::cout << "Connected, start writing messages!" << std::endl;
-
-    while (true)
-    {
-        // Вводим значения, пока не отправим Ctrl + D (Ctrl + C) или не введем .exit
-        std::getline(std::cin, line);
-        if (line == ".exit" || std::cin.eof())
-        {
-            break;
+        if (endpoint.empty()) {
+            endpoint = "127.0.0.1:12345";
         }
-
-        // Отправляем данные на сервер с помощью send
-        // В Unix для тех же целей можно использовать write()
-        send(sock, line.c_str(), static_cast<netsize_t>(line.size()), 0);
+        const auto separator = endpoint.find(':');
+        if (separator == std::string::npos) {
+            throw std::invalid_argument("Expected IPv4:port");
+        }
+        const auto port_text = endpoint.substr(separator + 1);
+        std::size_t parsed = 0;
+        const int port = std::stoi(port_text, &parsed);
+        if (parsed != port_text.size() || port < 1 || port > 65535) {
+            throw std::invalid_argument("Port must be between 1 and 65535");
+        }
+        TcpClient client(endpoint.substr(0, separator), static_cast<std::uint16_t>(port));
+        std::cout << "Connected. Enter a line, or .exit to quit.\n";
+        for (std::string line; std::getline(std::cin, line) && line != ".exit";) {
+            client.send(line);
+            const auto response = client.receive();
+            if (!response) {
+                throw std::runtime_error("Server disconnected before replying");
+            }
+            std::cout << "Server: " << *response << '\n';
+        }
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     }
-
-    // Закрываем сокет, вместе с ним соединение
-    close(sock);
-
-    Cleanup();
-    return 0;
 }
