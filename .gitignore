@@ -20,3 +20,5 @@ out/
 # IDE-специфичные данные
 .vs
 .idea
+
+/tickets.log

@@ -27,6 +27,12 @@ else()
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
 
+add_library(tcp_socket STATIC src/tcp_socket.cpp)
+target_include_directories(tcp_socket PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if (WIN32)
+    target_link_libraries(tcp_socket PUBLIC ws2_32)
+endif()
+
 # Подпроекты
 add_subdirectory(client_server)
 add_subdirectory(serialization)

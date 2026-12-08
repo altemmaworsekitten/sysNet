@@ -1,10 +1,5 @@
-# Подпроект, представляющий простое взаимодействие "один клиент - сервер"
-project(serialization)
+add_executable(server_serialization server.cpp)
+target_link_libraries(server_serialization PRIVATE tcp_socket)
 
-add_executable(server_serialization
-    server.cpp
-)
-
-add_executable(client_serialization
-    client.cpp
-)
+add_executable(client_serialization client.cpp)
+target_link_libraries(client_serialization PRIVATE tcp_socket)
